@@ -19,6 +19,16 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("doctor", help="Проверить окружение")
     demo = commands.add_parser("demo", help="Создать синтетический тестовый проект")
     demo.add_argument("directory", type=Path, help="Новая папка проекта")
+    timeline = commands.add_parser("timeline", help="Собрать и сохранить черновой монтаж")
+    resolve = commands.add_parser("export-resolve", help="Собрать пакет FCP 7 XML для Resolve")
+    for command in (timeline, resolve):
+        command.add_argument("project", type=Path, help="Папка проекта")
+        command.add_argument("--version", help="Название или ID версии")
+    resolve.add_argument("destination", type=Path, help="Новая папка пакета")
+    resolve.add_argument("--portable", action="store_true", help="Включить переносимые клипы")
+    resolve.add_argument(
+        "--handle-frames", type=int, default=0, help="Запас кадров с каждой стороны"
+    )
     args = parser.parse_args(argv)
     if args.command == "doctor":
         return run_diagnostics()
@@ -31,6 +41,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.exit(1, f"Демопроект не создан: {exc}\n")
         print(f"Демопроект создан: {directory}")
         return 0
+    if args.command in {"timeline", "export-resolve"}:
+        return _run_editing_command(parser, args)
 
     try:
         from .ui import run
@@ -46,3 +58,37 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Для окна MovieRecap Studio {reason}", file=sys.stderr)
         return 2
     return run()
+
+
+def _run_editing_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    from .application import build_draft, choose_version, export_resolve
+    from .project import ProjectStore
+
+    try:
+        with ProjectStore.open(args.project) as store:
+            version = choose_version(store, args.version)
+            if args.command == "timeline":
+                snapshot = build_draft(store, version.id)
+            else:
+                snapshot = export_resolve(
+                    store,
+                    version.id,
+                    args.destination,
+                    portable=args.portable,
+                    handle_frames=args.handle_frames,
+                )
+    except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as exc:
+        parser.exit(1, f"Операция не выполнена: {exc}\n")
+
+    duration = max((clip.timeline.end_frame for clip in snapshot.clips), default=0)
+    gaps = sum(clip.track == "V1" and clip.source is None for clip in snapshot.clips)
+    print(
+        f"«{version.title}»: {duration} кадров при {snapshot.frame_rate} кадр/с, пробелов: {gaps}."
+    )
+    warnings = snapshot.settings.get("warnings")
+    if isinstance(warnings, list):
+        for warning in warnings:
+            print(f"  {warning}")
+    if args.command == "export-resolve":
+        print(f"Пакет Resolve: {args.destination.absolute()}")
+    return 0

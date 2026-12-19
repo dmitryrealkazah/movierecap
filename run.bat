@@ -12,6 +12,10 @@ if /i "%~1"=="doctor" (
     uv run --frozen movierecap %*
 ) else if /i "%~1"=="demo" (
     uv run --frozen movierecap %*
+) else if /i "%~1"=="timeline" (
+    uv run --frozen movierecap %*
+) else if /i "%~1"=="export-resolve" (
+    uv run --frozen movierecap %*
 ) else (
     uv run --frozen --extra gui movierecap %*
 )

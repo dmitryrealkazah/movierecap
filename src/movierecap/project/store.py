@@ -2,7 +2,8 @@
 
 import json
 import sqlite3
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path, PurePath
 from types import TracebackType
@@ -695,17 +696,20 @@ class ProjectStore:
     def save_clip(self, clip: TimelineClip) -> None:
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            if clip.media_id is not None and clip.source is not None:
-                self._check_media_end(clip.media_id, clip.source.end_us)
-            if clip.take_id is not None and clip.source_samples is not None:
-                take = self._connection.execute(
-                    "SELECT sample_count FROM takes WHERE version_id = ? AND block_id = ? AND id = ?",
-                    (clip.version_id, clip.block_id, clip.take_id),
-                ).fetchone()
-                if take is not None and clip.source_samples.end_sample > take["sample_count"]:
-                    raise ValueError("Narration clip ends beyond the take sample count")
-            self._connection.execute(
-                """INSERT INTO timeline_clips
+            self._write_clip(clip)
+
+    def _write_clip(self, clip: TimelineClip) -> None:
+        if clip.media_id is not None and clip.source is not None:
+            self._check_media_end(clip.media_id, clip.source.end_us)
+        if clip.take_id is not None and clip.source_samples is not None:
+            take = self._connection.execute(
+                "SELECT sample_count FROM takes WHERE version_id = ? AND block_id = ? AND id = ?",
+                (clip.version_id, clip.block_id, clip.take_id),
+            ).fetchone()
+            if take is not None and clip.source_samples.end_sample > take["sample_count"]:
+                raise ValueError("Narration clip ends beyond the take sample count")
+        self._connection.execute(
+            """INSERT INTO timeline_clips
                        (version_id, block_id, id, track, media_id, take_id, source_start_us,
                         source_end_us, source_start_sample, source_end_sample,
                         start_frame, end_frame, locked)
@@ -721,8 +725,56 @@ class ProjectStore:
                        source_end_sample = excluded.source_end_sample,
                        start_frame = excluded.start_frame, end_frame = excluded.end_frame,
                        locked = excluded.locked""",
-                _clip_values(clip),
+            _clip_values(clip),
+        )
+
+    def rebuild_timeline(
+        self, version_id: str, build: Callable[[], ExportSnapshot]
+    ) -> ExportSnapshot:
+        """Build from a consistent view and replace active clips in one transaction."""
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            snapshot = build()
+            if snapshot.version_id != version_id or any(
+                clip.version_id != version_id for clip in snapshot.clips
+            ):
+                raise ValueError("Черновик содержит клипы другой версии.")
+            if snapshot.frame_rate != self.get_version(version_id).frame_rate:
+                raise ValueError("Частота кадров черновика не совпадает с версией.")
+            rows = self._connection.execute(
+                "SELECT id FROM script_blocks WHERE version_id = ? AND NOT archived",
+                (version_id,),
             )
+            active = {row["id"] for row in rows}
+            if any(clip.block_id not in active for clip in snapshot.clips):
+                raise ValueError("Черновик содержит клип удалённого абзаца.")
+            existing = self.list_clips(version_id)
+            new_by_id = {clip.id: clip for clip in snapshot.clips}
+            if len(new_by_id) != len(snapshot.clips):
+                raise ValueError("В черновике повторяются идентификаторы клипов.")
+            if any(clip.id in new_by_id for clip in self.list_clips(version_id, archived=True)):
+                raise ValueError("Черновик не может заменить архивные клипы.")
+            for clip in existing:
+                if clip.locked:
+                    replacement = new_by_id.get(clip.id)
+                    if replacement is None or replace(replacement, timeline=clip.timeline) != clip:
+                        raise ValueError("Сборка не может заменить закреплённый источник.")
+            self._connection.execute(
+                """DELETE FROM timeline_clips WHERE version_id = ?
+                   AND block_id IN (
+                       SELECT id FROM script_blocks WHERE version_id = ? AND NOT archived
+                   )""",
+                (version_id, version_id),
+            )
+            for clip in snapshot.clips:
+                self._write_clip(clip)
+            return snapshot
+
+    def read_timeline_snapshot(self, build: Callable[[], ExportSnapshot]) -> ExportSnapshot:
+        """Read a consistent draft for export without replacing the stored timeline."""
+        with self._connection:
+            self._connection.execute("BEGIN")
+            return build()
 
     def list_clips(self, version_id: str, *, archived: bool = False) -> list[TimelineClip]:
         rows = self._connection.execute(
