@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path, PurePath
 from types import TracebackType
@@ -45,6 +45,38 @@ def _version(row: sqlite3.Row) -> RecapVersion:
         source_version_id=row["source_version_id"],
         frame_rate=_rate(row),
     )
+
+
+def _block(version_id: str, values: dict) -> ScriptBlock:
+    return ScriptBlock(
+        version_id=version_id,
+        id=values["id"],
+        order=values["order"],
+        text=values["text"],
+        notes=values["notes"],
+        source_intervals=tuple(SourceInterval(**item) for item in values["source_intervals"]),
+        text_version=values["text_version"],
+        is_intro=bool(values["is_intro"]),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptImportBlock:
+    block: ScriptBlock
+    anchors: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptState:
+    version_id: str
+    project_id: str
+    path: PurePath | None
+    markdown: str | None
+    revision: int
+    blocks: tuple[ScriptBlock, ...]
+    archived: tuple[ScriptBlock, ...]
+    imported: tuple[ScriptImportBlock, ...]
+    take_state: tuple[tuple[object, ...], ...]
 
 
 def _clip_values(clip: TimelineClip) -> dict[str, int | str | None]:
@@ -244,10 +276,16 @@ class ProjectStore:
             )
             params = (version.id, source.id)
             self._connection.execute(
+                """INSERT INTO script_imports (version_id, path, markdown, revision)
+                   SELECT ?, path, markdown, revision FROM script_imports WHERE version_id = ?""",
+                params,
+            )
+            self._connection.execute(
                 """INSERT INTO script_blocks
                        (version_id, id, position, text, notes, source_intervals, text_version,
-                        is_intro)
-                   SELECT ?, id, position, text, notes, source_intervals, text_version, is_intro
+                         is_intro, archived, imported)
+                   SELECT ?, id, position, text, notes, source_intervals, text_version, is_intro,
+                          archived, imported
                    FROM script_blocks WHERE version_id = ?""",
                 params,
             )
@@ -348,51 +386,143 @@ class ProjectStore:
 
     def save_block(self, block: ScriptBlock) -> None:
         with self._connection:
-            self._connection.execute(
-                """INSERT INTO script_blocks
-                       (version_id, id, position, text, notes, source_intervals, text_version,
-                        is_intro)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (version_id, id) DO UPDATE SET
-                       position = excluded.position, text = excluded.text, notes = excluded.notes,
-                       source_intervals = excluded.source_intervals,
-                       text_version = excluded.text_version, is_intro = excluded.is_intro""",
-                (
-                    block.version_id,
-                    block.id,
-                    block.order,
-                    block.text,
-                    block.notes,
-                    _json([asdict(interval) for interval in block.source_intervals]),
-                    block.text_version,
-                    block.is_intro,
-                ),
-            )
+            self._write_block(block)
 
-    def list_blocks(self, version_id: str) -> list[ScriptBlock]:
-        rows = self._connection.execute(
-            "SELECT * FROM script_blocks WHERE version_id = ? ORDER BY position, id",
-            (version_id,),
+    def _write_block(self, block: ScriptBlock) -> None:
+        self._connection.execute(
+            """INSERT INTO script_blocks
+                   (version_id, id, position, text, notes, source_intervals, text_version,
+                     is_intro)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (version_id, id) DO UPDATE SET
+                   position = excluded.position, text = excluded.text, notes = excluded.notes,
+                   source_intervals = excluded.source_intervals,
+                   text_version = excluded.text_version, is_intro = excluded.is_intro""",
+            (
+                block.version_id,
+                block.id,
+                block.order,
+                block.text,
+                block.notes,
+                _json([asdict(interval) for interval in block.source_intervals]),
+                block.text_version,
+                block.is_intro,
+            ),
         )
+
+    def _script_rows(self, version_id: str, archived: bool | None = None):
+        sql = "SELECT *, position AS 'order' FROM script_blocks WHERE version_id = ?"
+        params = (version_id,)
+        if archived is not None:
+            sql += " AND archived = ?"
+            params += (archived,)
+        return self._connection.execute(sql + " ORDER BY position, id", params)
+
+    @staticmethod
+    def _script_block(version_id: str, row: sqlite3.Row) -> ScriptBlock:
+        values = dict(row)
+        values["source_intervals"] = json.loads(row["source_intervals"])
+        return _block(version_id, values)
+
+    def list_blocks(self, version_id: str, *, archived: bool = False) -> list[ScriptBlock]:
         return [
-            ScriptBlock(
-                version_id=version_id,
-                id=row["id"],
-                order=row["position"],
-                text=row["text"],
-                notes=row["notes"],
-                source_intervals=tuple(
-                    SourceInterval(**item) for item in json.loads(row["source_intervals"])
-                ),
-                text_version=row["text_version"],
-                is_intro=bool(row["is_intro"]),
-            )
-            for row in rows
+            self._script_block(version_id, row)
+            for row in self._script_rows(version_id, archived)
         ]
+
+    def script_path(self, version_id: str) -> PurePath | None:
+        self.get_version(version_id)
+        source = self._script_source(version_id)
+        return paths.optional_path(None if source is None else source["path"])
+
+    def _script_source(self, version_id: str) -> sqlite3.Row | None:
+        return self._connection.execute(
+            "SELECT * FROM script_imports WHERE version_id = ?", (version_id,)
+        ).fetchone()
+
+    def script_state(self, version_id: str) -> ScriptState:
+        # A deferred read transaction keeps the source and blocks on one SQLite snapshot.
+        with self._connection:
+            self._connection.execute("BEGIN")
+            return self._script_state(version_id)
+
+    def _script_state(self, version_id: str) -> ScriptState:
+        version = self.get_version(version_id)
+        source = self._script_source(version_id)
+        blocks, archived, imported = [], [], []
+        for row in self._script_rows(version_id):
+            target = archived if row["archived"] else blocks
+            target.append(self._script_block(version_id, row))
+            if row["imported"] is not None:
+                data = json.loads(row["imported"])
+                imported.append(
+                    ScriptImportBlock(_block(version_id, data["block"]), tuple(data["anchors"]))
+                )
+        takes = self._connection.execute(
+            "SELECT * FROM takes WHERE version_id = ? ORDER BY id", (version_id,)
+        )
+        return ScriptState(
+            version.id,
+            version.project_id,
+            paths.optional_path(None if source is None else source["path"]),
+            None if source is None else source["markdown"],
+            0 if source is None else source["revision"],
+            tuple(blocks),
+            tuple(archived),
+            tuple(imported),
+            tuple(tuple(row) for row in takes),
+        )
+
+    def write_script_import(
+        self,
+        expected: ScriptState,
+        path: PurePath,
+        markdown: str,
+        blocks: tuple[ScriptBlock, ...],
+        imported: tuple[ScriptImportBlock, ...],
+    ) -> None:
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                current = self._script_state(expected.version_id)
+            except KeyError:
+                current = None
+            if current != expected:
+                raise ValueError("Версия сценария изменилась. Откройте предпросмотр заново.")
+            if len(blocks) != len(imported) or any(
+                block.version_id != expected.version_id or block.id != item.block.id
+                for block, item in zip(blocks, imported, strict=True)
+            ):
+                raise ValueError("Несогласованный снимок импорта сценария")
+            self._connection.execute(
+                "UPDATE script_blocks SET archived = 1 WHERE version_id = ? AND archived = 0",
+                (expected.version_id,),
+            )
+            for block, item in zip(blocks, imported, strict=True):
+                self._write_block(block)
+                self._connection.execute(
+                    """UPDATE script_blocks SET archived = 0, imported = ?
+                       WHERE version_id = ? AND id = ?""",
+                    (_json(asdict(item)), block.version_id, block.id),
+                )
+            self._connection.execute(
+                """INSERT INTO script_imports (version_id, path, markdown, revision)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT (version_id) DO UPDATE SET
+                       path = excluded.path, markdown = excluded.markdown,
+                       revision = excluded.revision""",
+                (expected.version_id, paths.stored_path(path), markdown, expected.revision + 1),
+            )
 
     def save_take(self, take: Take) -> None:
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
+            archived = self._connection.execute(
+                "SELECT archived FROM script_blocks WHERE version_id = ? AND id = ?",
+                (take.version_id, take.block_id),
+            ).fetchone()
+            if archived is not None and archived["archived"]:
+                raise ValueError("Абзац перенесён в архив. Восстановите его перед записью дубля.")
             beyond_end = self._connection.execute(
                 """SELECT 1 FROM timeline_clips
                    WHERE version_id = ? AND take_id = ? AND source_end_sample > ? LIMIT 1""",
@@ -432,11 +562,17 @@ class ProjectStore:
             )
 
     def list_takes(self, version_id: str, block_id: str | None = None) -> list[Take]:
-        sql = "SELECT * FROM takes WHERE version_id = ?"
+        sql = "SELECT takes.* FROM takes WHERE version_id = ?"
         params = (version_id,)
         if block_id is not None:
             sql += " AND block_id = ?"
             params += (block_id,)
+        else:
+            sql += """ AND EXISTS (
+                SELECT 1 FROM script_blocks AS block
+                WHERE block.version_id = takes.version_id AND block.id = takes.block_id
+                  AND block.archived = 0
+            )"""
         rows = self._connection.execute(sql + " ORDER BY block_id, number", params)
         return [
             Take(
@@ -454,6 +590,26 @@ class ProjectStore:
             )
             for row in rows
         ]
+
+    def select_take(self, version_id: str, block_id: str, take_id: str) -> Take:
+        """Select a take without replacing its possibly updated recording metadata."""
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._connection.execute(
+                "UPDATE takes SET selected = 0 WHERE version_id = ? AND block_id = ? AND selected",
+                (version_id, block_id),
+            )
+            updated = self._connection.execute(
+                """UPDATE takes SET selected = 1
+                   WHERE version_id = ? AND block_id = ? AND id = ?
+                     AND EXISTS (SELECT 1 FROM script_blocks AS block
+                                 WHERE block.version_id = takes.version_id
+                                   AND block.id = takes.block_id AND NOT block.archived)""",
+                (version_id, block_id, take_id),
+            )
+            if updated.rowcount != 1:
+                raise KeyError(take_id)
+            return next(take for take in self.list_takes(version_id, block_id) if take.id == take_id)
 
     def _check_media_end(self, media_id: str, end_us: int) -> None:
         media = self._connection.execute(
@@ -568,10 +724,14 @@ class ProjectStore:
                 _clip_values(clip),
             )
 
-    def list_clips(self, version_id: str) -> list[TimelineClip]:
+    def list_clips(self, version_id: str, *, archived: bool = False) -> list[TimelineClip]:
         rows = self._connection.execute(
-            "SELECT * FROM timeline_clips WHERE version_id = ? ORDER BY start_frame, track, id",
-            (version_id,),
+            """SELECT clip.* FROM timeline_clips AS clip
+               JOIN script_blocks AS block ON block.version_id = clip.version_id
+                                           AND block.id = clip.block_id
+               WHERE clip.version_id = ? AND block.archived = ?
+               ORDER BY clip.start_frame, clip.track, clip.id""",
+            (version_id, archived),
         )
         return [_clip(row) for row in rows]
 

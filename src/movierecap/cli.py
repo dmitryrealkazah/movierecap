@@ -34,12 +34,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         from .ui import run
-    except ModuleNotFoundError as exc:
-        if exc.name != "PySide6":
+    except ImportError as exc:
+        if exc.name == "PySide6" and isinstance(exc, ModuleNotFoundError):
+            reason = "установите PySide6: uv sync --frozen --extra gui"
+        elif (exc.name or "").startswith("PySide6.") or (
+            exc.path and Path(exc.path).parent.name in {"PySide6", "shiboken6"}
+        ):
+            reason = f"не удалось загрузить компоненты Qt. Проверьте системные библиотеки: {exc}"
+        else:
             raise
-        print(
-            "Для окна MovieRecap Studio установите PySide6: uv sync --frozen --extra gui",
-            file=sys.stderr,
-        )
+        print(f"Для окна MovieRecap Studio {reason}", file=sys.stderr)
         return 2
     return run()
