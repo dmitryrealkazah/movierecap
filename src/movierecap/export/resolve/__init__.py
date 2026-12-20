@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import wave
+from collections.abc import Callable
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -15,6 +16,8 @@ from movierecap.contracts import ExportSnapshot, FrameInterval, TimelineClip
 from movierecap.contracts.time import microseconds_to_frame
 from movierecap.project import ProjectStore
 
+from ..control import check_cancelled
+from ..inputs import ExportInputs
 from ._media import (
     SAMPLE_RATE,
     Movie,
@@ -119,13 +122,14 @@ def _source_frames(clip: TimelineClip, movie: Movie, timeline_rate: Fraction) ->
 
 
 def _film_items(
-    store: ProjectStore,
+    store: ProjectStore | ExportInputs,
     tracks: dict[str, list[TimelineClip]],
     staging: Path,
     snapshot: ExportSnapshot,
     *,
     portable: bool,
     handles: int,
+    cancel: Callable[[], bool] | None = None,
 ) -> list[ResolveItem]:
     movies: dict[str, tuple[int, Movie]] = {}
     full_media: dict[str, tuple[ResolveAsset, ResolveAsset | None]] = {}
@@ -137,6 +141,7 @@ def _film_items(
     items = []
     placeholder_labels: set[str] = set()
     for index, clip in enumerate(tracks["V1"], 1):
+        check_cancelled(cancel)
         if clip.media_id is None:
             try:
                 label = f"ЗАМЕНИТЬ · АБЗАЦ {order[clip.block_id]}"
@@ -154,6 +159,7 @@ def _film_items(
                 frames,
                 _WIDTH,
                 _HEIGHT,
+                cancel=cancel,
             )
             items.append(ResolveItem(clip, picture, FrameInterval(0, frames)))
             continue
@@ -176,6 +182,7 @@ def _film_items(
                 reference,
                 snapshot.frame_rate,
                 audio_index,
+                check=lambda: check_cancelled(cancel),
             )
             movies[media_id] = (len(movies) + 1, movie)
         number, movie = movies[media_id]
@@ -192,9 +199,11 @@ def _film_items(
                 max(0, source.start_frame - handles),
                 min(movie.frames, source.end_frame + handles),
             )
-            picture = render_picture(movie, span, directory / f"clip-{index:04d}.mov")
+            picture = render_picture(
+                movie, span, directory / f"clip-{index:04d}.mov", cancel=cancel
+            )
             audio = (
-                render_audio(movie, span, directory / f"clip-{index:04d}-a2.wav")
+                render_audio(movie, span, directory / f"clip-{index:04d}-a2.wav", cancel=cancel)
                 if audio_clip is not None
                 else None
             )
@@ -211,12 +220,12 @@ def _film_items(
                     picture = movie.asset()
                 else:
                     directory.mkdir(parents=True, exist_ok=True)
-                    picture = render_picture(movie, span, directory / f"{name}.mov")
+                    picture = render_picture(movie, span, directory / f"{name}.mov", cancel=cancel)
                 full_media[media_id] = (picture, None)
             picture, audio = full_media[media_id]
             if audio_clip is not None and audio is None:
                 directory.mkdir(parents=True, exist_ok=True)
-                audio = render_audio(movie, span, directory / f"{name}-a2.wav")
+                audio = render_audio(movie, span, directory / f"{name}-a2.wav", cancel=cancel)
                 full_media[media_id] = (picture, audio)
         link_id = clip.id if audio_clip is not None else None
         items.append(ResolveItem(clip, picture, source, link_id))
@@ -229,10 +238,11 @@ def _film_items(
 
 
 def _narration_items(
-    store: ProjectStore,
+    store: ProjectStore | ExportInputs,
     clips: list[TimelineClip],
     staging: Path,
     snapshot: ExportSnapshot,
+    cancel: Callable[[], bool] | None = None,
 ) -> list[ResolveItem]:
     takes = {take.id: take for take in store.list_takes(snapshot.version_id)}
     directory = staging / "media" / "takes"
@@ -240,6 +250,7 @@ def _narration_items(
     with wave.open(str(staging / "voice.wav"), "wb") as voice:
         voice.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
         for index, clip in enumerate(clips, 1):
+            check_cancelled(cancel)
             take = takes.get(clip.take_id)
             if (
                 take is None
@@ -256,18 +267,21 @@ def _narration_items(
                 directory / f"take-{index:04d}.wav",
                 snapshot.frame_rate,
                 voice,
+                cancel=cancel,
             )
             items.append(ResolveItem(clip, asset, source))
     return items
 
 
 def publish_resolve(
-    store: ProjectStore,
+    store: ProjectStore | ExportInputs,
     snapshot: ExportSnapshot,
     directory: Path,
     *,
     portable: bool = False,
     handle_frames: int = 0,
+    preview: Callable[[Path], Path] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> ExportSnapshot:
     """Publish a complete package and return its snapshot for the caller to persist."""
     if type(handle_frames) is not int or handle_frames < 0:
@@ -277,6 +291,7 @@ def publish_resolve(
     destination = directory.parent.resolve() / directory.name
     if os.path.lexists(destination):
         raise FileExistsError(destination)
+    check_cancelled(cancel)
     tracks = _check_clips(snapshot)
     title = store.get_version(snapshot.version_id).title
     title = f"{title} · {destination.name} · {snapshot.id[:8]}"
@@ -292,8 +307,9 @@ def publish_resolve(
             snapshot,
             portable=portable,
             handles=handle_frames,
+            cancel=cancel,
         )
-        items.extend(_narration_items(store, tracks["A1"], staging, snapshot))
+        items.extend(_narration_items(store, tracks["A1"], staging, snapshot, cancel))
 
         media: dict[Path, str | None] = {}
         published_items = []
@@ -330,6 +346,16 @@ def publish_resolve(
                 {"xml_path": str(path), "path": relative} for path, relative in media.items()
             ],
         }
+        check_cancelled(cancel)
+        if preview is not None:
+            expected = staging / "preview.mp4"
+            if (
+                preview(expected) != expected
+                or not expected.is_file()
+                or not expected.stat().st_size
+            ):
+                raise ValueError("Рендер не создал preview.mp4 в пакете.")
+            manifest["preview"] = "preview.mp4"
         (staging / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -340,6 +366,7 @@ def publish_resolve(
             for path in sorted(staging.rglob("*"))
             if path.is_file()
         )
+        check_cancelled(cancel)
         _publish_directory(staging, destination)
     return replace(
         snapshot,

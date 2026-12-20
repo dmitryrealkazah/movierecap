@@ -280,6 +280,22 @@ def _audio_stream(media: MediaAsset) -> int | None:
     return next((track.index for track in media.tracks if track.kind == "audio"), None)
 
 
+def _locked_audio_ids(previous: list[TimelineClip]) -> dict[str, str]:
+    """Match stored V1/A2 pairs before locks are moved with their narration."""
+    audio = {
+        (clip.block_id, clip.timeline, clip.media_id, clip.source): clip.id
+        for clip in previous
+        if clip.track == "A2" and clip.source is not None
+    }
+    pairs = {}
+    for clip in previous:
+        if clip.track == "V1" and clip.locked:
+            audio_id = audio.get((clip.block_id, clip.timeline, clip.media_id, clip.source))
+            if audio_id is not None:
+                pairs[clip.id] = audio_id
+    return pairs
+
+
 def assemble(store: ProjectStore, version_id: str) -> AssemblyResult:
     """Build V1, A1 and A2 from store records without saving the draft or inspecting files."""
     version = store.get_version(version_id)
@@ -336,7 +352,10 @@ def assemble(store: ProjectStore, version_id: str) -> AssemblyResult:
     used = {media_id: _UsedFrames() for media_id in assets}
     streams = {media_id: _audio_stream(media) for media_id, media in assets.items()}
     locked = _load_locks(previous, narration, assets, used, version.frame_rate)
+    locked_audio_ids = _locked_audio_ids(previous)
     occupied_ids = {clip.id for block_locks in locked.values() for clip in block_locks}
+    occupied_ids.update(locked_audio_ids.values())
+    occupied_ids.update(clip.id for clip in store.list_clips(version_id, archived=True))
 
     clips = []
     warnings = []
@@ -375,7 +394,9 @@ def assemble(store: ProjectStore, version_id: str) -> AssemblyResult:
                 )
             paths[media.path] = None
             if streams[media.id] is not None:
-                audio_id = _claim_id(_id(version_id, clip.id, "A2"), occupied_ids)
+                audio_id = locked_audio_ids.get(clip.id)
+                if audio_id is None:
+                    audio_id = _claim_id(_id(version_id, clip.id, "A2"), occupied_ids)
                 clips.append(replace(clip, id=audio_id, track="A2"))
 
     ordered = tuple(sorted(clips, key=lambda clip: (clip.timeline.start_frame, clip.track)))

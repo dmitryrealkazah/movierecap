@@ -2,16 +2,19 @@
 
 import os
 import re
+import subprocess
 import wave
+from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from movierecap.contracts import FrameInterval, MediaAsset, seconds_to_frame
-from movierecap.media._ffmpeg import MediaError, local_file, probe, run_tool, seconds
+from movierecap.media._ffmpeg import MediaError, local_file, probe, seconds
 from movierecap.media._movie import _file_stamp, _metadata, _Video, _video_info, probe_movie
 
+from ..control import run_ffmpeg
 from .xml import ResolveAsset
 
 SAMPLE_RATE = 48_000
@@ -22,8 +25,17 @@ def frame_samples(frame: int, rate: Fraction) -> int:
     return seconds_to_frame(Fraction(frame) / rate, Fraction(SAMPLE_RATE))
 
 
-def ffmpeg(*args: str, timeout: float = TIMEOUT) -> None:
-    run_tool("ffmpeg", "-v", "error", "-nostdin", "-xerror", "-n", *args, timeout=timeout)
+def ffmpeg(*args: str, timeout: float = TIMEOUT, cancel: Callable[[], bool] | None = None) -> None:
+    command = ["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-xerror", "-n", *args]
+    try:
+        run_ffmpeg(command, cancel=cancel, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise MediaError(f"FFmpeg не завершился за {timeout:g} с.") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.decode("utf-8", errors="replace").strip()
+        raise MediaError(f"FFmpeg: {detail or f'код выхода {exc.returncode}'}") from exc
+    except OSError as exc:
+        raise MediaError(f"Не удалось запустить FFmpeg. Проверьте PATH: {exc}") from exc
 
 
 def file_input(path: Path) -> tuple[str, ...]:
@@ -69,10 +81,12 @@ def read_movie(
     reference: MediaAsset,
     timeline_rate: Fraction,
     audio_index: int | None,
+    *,
+    check: Callable[[], None] | None = None,
 ) -> Movie:
     path = local_file(path)
     stamp = _file_stamp(path)
-    if probe_movie(path).asset.fingerprint != reference.fingerprint:
+    if probe_movie(path, check=check).asset.fingerprint != reference.fingerprint:
         raise MediaError(f"Файл не совпадает с исходным фильмом проекта: «{path}».")
     metadata = _metadata(path)
     if stamp != _file_stamp(path):
@@ -185,7 +199,9 @@ def _rendered_asset(path: Path, rate: Fraction, frames: int) -> ResolveAsset:
     return ResolveAsset(path, rate, frames, "video", width=video.width, height=video.height)
 
 
-def render_picture(movie: Movie, frames: FrameInterval, path: Path) -> ResolveAsset:
+def render_picture(
+    movie: Movie, frames: FrameInterval, path: Path, *, cancel: Callable[[], bool] | None = None
+) -> ResolveAsset:
     start = movie.start + Fraction(frames.start_frame) / movie.rate
     count = frames.end_frame - frames.start_frame
     filters = [f"setpts=PTS-({start})/TB"]
@@ -207,11 +223,14 @@ def render_picture(movie: Movie, frames: FrameInterval, path: Path) -> ResolveAs
         *_video_output(
             path, movie.rate, count, round(movie.video.width * movie.video.sar), movie.video.height
         ),
+        cancel=cancel,
     )
     return _rendered_asset(path, movie.rate, count)
 
 
-def render_audio(movie: Movie, frames: FrameInterval, path: Path) -> ResolveAsset:
+def render_audio(
+    movie: Movie, frames: FrameInterval, path: Path, *, cancel: Callable[[], bool] | None = None
+) -> ResolveAsset:
     assert movie.audio is not None
     start_sample = frame_samples(frames.start_frame, movie.rate)
     samples = frame_samples(frames.end_frame, movie.rate) - start_sample
@@ -243,6 +262,7 @@ def render_audio(movie: Movie, frames: FrameInterval, path: Path) -> ResolveAsse
         "-rf64",
         "auto",
         str(path),
+        cancel=cancel,
     )
     actual = wav_samples(path)
     if actual == 0:
@@ -302,6 +322,8 @@ def render_placeholder(
     frames: int,
     width: int,
     height: int,
+    *,
+    cancel: Callable[[], bool] | None = None,
 ) -> ResolveAsset:
     ffmpeg(
         "-f",
@@ -314,5 +336,6 @@ def render_placeholder(
         f"drawtext={_drawtext_font()}:text='{title}':fontcolor=white:"
         "fontsize=h/12:x=(w-text_w)/2:y=(h-text_h)/2",
         *_video_output(path, rate, frames, width, height),
+        cancel=cancel,
     )
     return _rendered_asset(path, rate, frames)

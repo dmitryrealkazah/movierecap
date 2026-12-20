@@ -1,4 +1,5 @@
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -145,18 +146,25 @@ def _file_stamp(path: Path) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def probe_movie(path: Path) -> MovieProbe:
+def probe_movie(path: Path, *, check: Callable[[], None] | None = None) -> MovieProbe:
     """Read metadata and compute the demo's streaming SHA-256.
 
     The VFR flag is a metadata hint (average rate differs from nominal rate).
     Frame extraction always uses decoded timestamps.
     """
+    if check is not None:
+        check()
     path = local_file(path)
     stamp = _file_stamp(path)
     data = _metadata(path)
     video = _video_info(data)
     with path.open("rb") as stream:
-        fingerprint = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        while chunk := stream.read(1024 * 1024):
+            if check is not None:
+                check()
+            digest.update(chunk)
+        fingerprint = digest.hexdigest()
     if _file_stamp(path) != stamp:
         raise MediaError(f"Файл изменился при проверке: «{path}».")
     tracks = tuple(

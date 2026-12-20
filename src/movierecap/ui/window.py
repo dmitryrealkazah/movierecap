@@ -1,9 +1,9 @@
 """Project, version and paragraph navigation for the manual workspace."""
 
-import sqlite3
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 
 from PySide6.QtCore import (
     QByteArray,
@@ -29,6 +29,7 @@ from PySide6.QtGui import (
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListView,
     QMainWindow,
     QMenu,
@@ -49,12 +51,16 @@ from PySide6.QtWidgets import (
 )
 
 from movierecap.contracts import ScriptBlock, SourceInterval, Take
+from movierecap.export.control import ExportCancelled
 from movierecap.project import ProjectStore
 
+from .editor.export_page import ExportPage
+from .editor.page import EditorPage
 from .playback import MoviePlayer, time_label
+from .widgets import OPERATION_ERRORS as _OPERATION_ERRORS
+from .widgets import button as _button
 
 _USER_ROLE = Qt.ItemDataRole.UserRole
-_OPERATION_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error)
 
 
 class _ProjectTask(QThread):
@@ -66,11 +72,13 @@ class _ProjectTask(QThread):
         operation: Callable[[ProjectStore], object],
         on_result: Callable,
         parent: QWidget,
+        cancel: Event | None,
     ) -> None:
         super().__init__(parent)
         self.directory = directory
         self.operation = operation
         self.on_result = on_result
+        self.cancel = cancel
         self.result = None
         self.failure: Exception | None = None
 
@@ -109,12 +117,6 @@ class _ScriptCheck(QRunnable):
         self.signals.finished.emit(self.generation, text)
 
 
-def _button(text: str, action: Callable) -> QPushButton:
-    button = QPushButton(text)
-    button.clicked.connect(action)
-    return button
-
-
 def _text_panel(name: str, *, size: int | None = None) -> QPlainTextEdit:
     panel = QPlainTextEdit()
     panel.setReadOnly(True)
@@ -148,6 +150,7 @@ class MainWindow(QMainWindow):
         self._film_duration_us: int | None = None
         self._script_path: Path | None = None
         self._script_generation = 0
+        self._materials_layout: QByteArray | None = None
 
         self.setWindowTitle("MovieRecap Studio")
         self.resize(1120, 770)
@@ -187,15 +190,60 @@ class MainWindow(QMainWindow):
 
         self._shortcut("F2", lambda: self.set_mode(0))
         self._shortcut("F3", lambda: self.set_mode(1))
+        self._shortcut("F4", lambda: self.set_mode(2))
+        self._shortcut("F5", lambda: self.set_mode(3))
         self._shortcut("F12", self._show_display_menu)
+        for key, action in (
+            ("F6", self.editor.toggle_source),
+            ("F7", lambda: self.editor.go_problem(1)),
+            ("Shift+F7", lambda: self.editor.go_problem(-1)),
+            ("F9", self.editor.repeat_preview),
+            ("F11", self.editor.fullscreen),
+            ("Esc", self.editor.reset_edit),
+            ("Alt+Backspace", lambda: self.editor.undo_redo(undo=True)),
+            ("Alt+Shift+Backspace", lambda: self.editor.undo_redo(undo=False)),
+        ):
+            self._shortcut(key, lambda callback=action: self._editor_action(callback))
+        for widget in (self.movie.video, self.editor.draft.video):
+            for key, action in (
+                ("Left", lambda: self.editor.step(-1)),
+                ("Right", lambda: self.editor.step(1)),
+                ("Shift+Left", lambda: self.editor.jump_cut(-1)),
+                ("Shift+Right", lambda: self.editor.jump_cut(1)),
+                ("Home", lambda: self.editor.mark_trim(start=True)),
+                ("End", lambda: self.editor.mark_trim(start=False)),
+                ("Up", lambda: self._move_block(-1)),
+                ("Down", lambda: self._move_block(1)),
+                ("Return", self.editor.apply_edit),
+                ("Enter", self.editor.apply_edit),
+            ):
+                self._shortcut(key, lambda callback=action: self._editor_action(callback), widget)
         self._shortcut("Space", self._toggle_playback, self.block_list)
+        self._shortcut(
+            "Space",
+            lambda: self._editor_action(self.editor.active_player.toggle),
+            self.editor.table,
+        )
+        self._shortcut("Space", self.editor.draft.toggle, self.editor.draft.video)
         self._shortcut("Space", self._toggle_dub, self.take_box)
         self._shortcut("Return", self._accept_next, self.take_box)
         self._shortcut("Enter", self._accept_next, self.take_box)
         self._shortcut("Space", self.movie.toggle, self.movie.video)
         self.movie.video.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.summary = QLabel()
+        self.cancel_task = _button("Отменить операцию", self._cancel_task)
+        self.statusBar().addPermanentWidget(self.cancel_task)
+        self.cancel_task.hide()
         self.statusBar().addPermanentWidget(self.summary)
+
+    def _editor_action(self, action: Callable) -> None:
+        if (
+            self.store is not None
+            and self._task is None
+            and self.mode_pages.currentIndex() == 2
+            and not isinstance(self.focusWidget(), (QLineEdit, QAbstractSpinBox, QComboBox))
+        ):
+            action()
 
     def _shortcut(self, key: str, action: Callable, widget: QWidget | None = None) -> None:
         shortcut = QShortcut(QKeySequence(key), self if widget is None else widget)
@@ -229,7 +277,9 @@ class MainWindow(QMainWindow):
     def _build_workspace(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        header = QHBoxLayout()
+        self.workspace_header = QWidget()
+        header = QHBoxLayout(self.workspace_header)
+        header.setContentsMargins(0, 0, 0, 0)
         self.project_name = QLabel()
         self.project_name.setTextFormat(Qt.TextFormat.PlainText)
         self.project_name.setWordWrap(True)
@@ -247,18 +297,20 @@ class MainWindow(QMainWindow):
         header.addWidget(self.copy_button)
         self.delete_button = _button("Удалить…", self._delete_version)
         header.addWidget(self.delete_button)
-        layout.addLayout(header)
+        layout.addWidget(self.workspace_header)
 
-        modes = QHBoxLayout()
+        self.workspace_modes = QWidget()
+        modes = QHBoxLayout(self.workspace_modes)
+        modes.setContentsMargins(0, 0, 0, 0)
         self.mode_buttons = []
-        for index, text in enumerate(("Материалы", "Озвучка")):
+        for index, text in enumerate(("Материалы", "Озвучка", "Монтаж", "Экспорт")):
             button = _button(text, lambda checked=False, i=index: self.set_mode(i))
             button.setCheckable(True)
             button.setToolTip(f"{text} (F{index + 2})")
             modes.addWidget(button)
             self.mode_buttons.append(button)
         modes.addStretch()
-        layout.addLayout(modes)
+        layout.addWidget(self.workspace_modes)
 
         self.block_model = QStandardItemModel(self)
         self.block_list = QListView()
@@ -274,6 +326,10 @@ class MainWindow(QMainWindow):
         self.mode_pages = QStackedWidget()
         self.mode_pages.addWidget(self._build_materials())
         self.mode_pages.addWidget(self._build_voice())
+        self.editor = EditorPage(self)
+        self.export_page = ExportPage(self)
+        self.mode_pages.addWidget(self.editor)
+        self.mode_pages.addWidget(self.export_page)
         self.horizontal = QSplitter()
         self.horizontal.addWidget(self.block_list)
         self.horizontal.addWidget(self.mode_pages)
@@ -282,7 +338,8 @@ class MainWindow(QMainWindow):
 
         self.vertical = QSplitter(Qt.Orientation.Vertical)
         self.vertical.addWidget(self.horizontal)
-        self.vertical.addWidget(self._build_context())
+        self.context = self._build_context()
+        self.vertical.addWidget(self.context)
         self.vertical.setChildrenCollapsible(False)
         self.vertical.setStretchFactor(0, 1)
         self.vertical.setStretchFactor(1, 0)
@@ -420,9 +477,14 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Дождитесь завершения текущей операции.")
             event.ignore()
             return
+        if self.isFullScreen():
+            self.editor.fullscreen()
         self.settings.setValue("layout/window", self.saveGeometry())
         for key, splitter in self._splitters():
-            self.settings.setValue(f"layout/{key}", splitter.saveState())
+            state = self._materials_layout if key == "materials" else None
+            self.settings.setValue(
+                f"layout/{key}", state if state is not None else splitter.saveState()
+            )
         self.settings.sync()
         self._close_secondary()
         self._release_project()
@@ -480,7 +542,9 @@ class MainWindow(QMainWindow):
 
     def _release_project(self) -> None:
         self._script_generation += 1
+        self.editor.release()
         self.movie.set_source(None)
+        self.export_page.reset()
         self.dub.stop()
         self.dub.setSource(QUrl())
         if self.store is not None:
@@ -502,10 +566,10 @@ class MainWindow(QMainWindow):
             self.project_name.setText(project.title)
             self.project_name.setToolTip(str(store.directory))
             self._refresh_movie()
-            mode = self.settings.value(f"{self._project_key}/mode", 0)
-            self.set_mode(1 if mode in (1, "1") else 0)
             selected = self.settings.value(f"{self._project_key}/version", "", type=str)
             self._refresh_versions(selected)
+            mode = self.settings.value(f"{self._project_key}/mode", 0, type=int)
+            self.set_mode(mode if 0 <= mode < self.mode_pages.count() else 0)
             loaded = True
         finally:
             if not loaded:
@@ -526,6 +590,8 @@ class MainWindow(QMainWindow):
         self.settings.remove("lastProject")
 
     def _return_to_welcome(self) -> None:
+        if self.isFullScreen():
+            self.editor.fullscreen()
         self._close_secondary()
         self._release_project()
         self.pages.setCurrentIndex(0)
@@ -551,6 +617,7 @@ class MainWindow(QMainWindow):
         self.movie.pause()
         self.dub.stop()
         self.version_id = self.versions.currentData()
+        self.editor.reset_version()
         self.settings.setValue(f"{self._project_key}/version", self.version_id or "")
         self.copy_button.setEnabled(self.version_id is not None)
         self.delete_button.setEnabled(self.version_id is not None)
@@ -603,14 +670,41 @@ class MainWindow(QMainWindow):
     def set_mode(self, index: int) -> None:
         if self.store is None or self._task is not None:
             return
+        previous = self.mode_pages.currentIndex()
+        if previous == 2 and index != 2:
+            self.editor.deactivate()
+        if index == 2:
+            if self.material_splitter.indexOf(self.movie) != -1:
+                self._materials_layout = self.material_splitter.saveState()
+            self.editor.attach_movie()
+        elif self.material_splitter.indexOf(self.movie) == -1:
+            self.material_splitter.insertWidget(1, self.movie)
+            if self._materials_layout is not None:
+                self.material_splitter.restoreState(self._materials_layout)
+                self._materials_layout = None
         self.mode_pages.setCurrentIndex(index)
+        self.context.setVisible(index < 2)
         for position, button in enumerate(self.mode_buttons):
             button.setChecked(position == index)
         self.settings.setValue(f"{self._project_key}/mode", index)
-        if index == 1:
+        if index in (1, 3):
             self.movie.pause()
-        else:
+        if index != 1:
             self.dub.stop()
+        if index == 3:
+            self.export_page.refresh()
+
+    def select_block(self, block_id: str | None) -> None:
+        for row, key in enumerate(self.blocks):
+            if key == block_id:
+                self.block_list.setCurrentIndex(self.block_model.index(row, 0))
+                return
+
+    def _move_block(self, step: int) -> None:
+        current = self.block_list.currentIndex().row()
+        index = self.block_model.index(current + step, 0)
+        if index.isValid():
+            self.block_list.setCurrentIndex(index)
 
     def _block_key(self) -> str:
         return f"{self._project_key}/blocks/{self.version_id}"
@@ -643,7 +737,11 @@ class MainWindow(QMainWindow):
                     row = number - 1
             self.block_list.setCurrentIndex(self.block_model.index(row, 0))
         self.voice_summary.setText(f"Озвучено {voiced} из {len(self.blocks)}")
+        self.editor.invalidate()
         self._block_changed(self.block_list.currentIndex())
+        self.editor.refresh()
+        if self.mode_pages.currentIndex() == 3 and self.store is not None:
+            self.export_page.refresh()
 
     def _block_status(self, block: ScriptBlock, accepted: Take | None) -> str:
         if accepted is None:
@@ -690,6 +788,7 @@ class MainWindow(QMainWindow):
             self.summary.setText(f"Абзац {row + 1} из {len(self.blocks)} · Сохранено")
         self._refresh_intervals()
         self._refresh_takes()
+        self.editor.select_block()
 
     def _context_excerpt(self, row: int) -> str:
         block_id = self.block_model.index(row, 0).data(_USER_ROLE)
@@ -724,6 +823,9 @@ class MainWindow(QMainWindow):
             button.setEnabled(playable)
 
     def _play_block(self, *_args) -> None:
+        if self.mode_pages.currentIndex() == 2:
+            self.editor.play_block()
+            return
         interval = self.intervals.currentData()
         if interval is not None and self.fragment_button.isEnabled():
             self.set_mode(0)
@@ -773,16 +875,26 @@ class MainWindow(QMainWindow):
         finally:
             dialog.deleteLater()
 
-    def _run_task(self, label: str, operation: Callable, on_result: Callable) -> None:
+    def _run_task(
+        self, label: str, operation: Callable, on_result: Callable, *, cancel: Event | None = None
+    ) -> None:
         if self.store is None or self._task is not None:
             return
-        task = _ProjectTask(self.store.directory, operation, on_result, self)
+        task = _ProjectTask(self.store.directory, operation, on_result, self, cancel)
         self._task = task
         self.pages.setEnabled(False)
         self.menuBar().setEnabled(False)
+        self.cancel_task.setVisible(cancel is not None)
+        self.cancel_task.setEnabled(cancel is not None)
         self.statusBar().showMessage(label)
         task.finished.connect(self._task_finished, Qt.ConnectionType.QueuedConnection)
         task.start()
+
+    def _cancel_task(self) -> None:
+        if self._task is not None and self._task.cancel is not None:
+            self._task.cancel.set()
+            self.cancel_task.setEnabled(False)
+            self.statusBar().showMessage("Отмена операции…")
 
     @Slot()
     def _task_finished(self) -> None:
@@ -792,10 +904,14 @@ class MainWindow(QMainWindow):
         self._task = None
         self.pages.setEnabled(True)
         self.menuBar().setEnabled(True)
+        self.cancel_task.hide()
         self.statusBar().clearMessage()
         task.deleteLater()
         if task.failure is not None:
-            self._failure("Операция не выполнена", task.failure)
+            if isinstance(task.failure, ExportCancelled):
+                self.statusBar().showMessage("Операция отменена", 4000)
+            else:
+                self._failure("Операция не выполнена", task.failure)
             return
         try:
             task.on_result(task.result)
@@ -932,6 +1048,7 @@ class MainWindow(QMainWindow):
         try:
             asset = select_audio(self.store, stream_id)
             self.movie.set_source(self._media_path, audio_ordinal(asset, stream_id))
+            self.editor.invalidate()
             if self.audio_tracks.itemData(0) is None:
                 with QSignalBlocker(self.audio_tracks):
                     self.audio_tracks.removeItem(0)
@@ -1094,10 +1211,13 @@ class MainWindow(QMainWindow):
         self._run_task("Подготовка WAV…", load, refresh)
 
     def _toggle_playback(self) -> None:
-        if self.mode_pages.currentIndex() == 0:
+        mode = self.mode_pages.currentIndex()
+        if mode == 0:
             self.movie.toggle()
-        else:
+        elif mode == 1:
             self._toggle_dub()
+        elif mode == 2:
+            self.editor.active_player.toggle()
 
     def _toggle_dub(self) -> None:
         take = self.take_box.currentData()
@@ -1111,6 +1231,7 @@ class MainWindow(QMainWindow):
             self.dub.stop()
         else:
             self.movie.pause()
+            self.editor.draft.pause()
             self.dub.setSource(QUrl.fromLocalFile(str(path)))
             self.dub.setPosition(0)
             self.dub.play()
@@ -1205,9 +1326,13 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "Клавиши",
-            "F2 — Материалы, F3 — Озвучка, F12 — второй экран\n"
+            "F2 — Материалы, F3 — Озвучка, F4 — Монтаж, F5 — Экспорт\n"
+            "F6 — Фильм / Черновик, F7 / Shift+F7 — проблемы, F9 — повтор\n"
+            "F11 — полноэкранный просмотр, F12 — второй экран\n"
             "↑ / ↓ — выбрать абзац в списке\n"
             "Пробел — воспроизвести фильм или выбранный дубль\n"
+            "← / → — шаг по кадрам, Shift+← / → — склейки, Home / End — подрезка\n"
+            "Alt+Backspace / Alt+Shift+Backspace — отменить / повторить правку\n"
             "Enter в списке дублей — принять дубль и перейти дальше\n"
             "Page Up / Page Down — прокрутить текст",
         )

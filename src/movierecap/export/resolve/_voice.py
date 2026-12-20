@@ -1,6 +1,7 @@
 """Export the selected takes and a sample-exact narration reference."""
 
 import wave
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 
@@ -9,6 +10,8 @@ from movierecap.media._ffmpeg import MediaError, local_file
 from movierecap.project import ProjectStore
 from movierecap.takes import playback_path
 
+from ..control import check_cancelled
+from ..inputs import ExportInputs
 from ._media import SAMPLE_RATE, ffmpeg, file_input, wav_samples
 from .xml import ResolveAsset
 
@@ -18,12 +21,14 @@ def _normalized_sample(sample: int, rate: int) -> int:
 
 
 def render_take(
-    store: ProjectStore,
+    store: ProjectStore | ExportInputs,
     take: Take,
     clip: TimelineClip,
     path: Path,
     rate: Fraction,
     reference: wave.Wave_write,
+    *,
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[ResolveAsset, FrameInterval]:
     source = local_file(playback_path(store, take))
     if wav_samples(source) != take.sample_count:
@@ -46,6 +51,7 @@ def render_take(
         "-c:a",
         "pcm_s16le",
         str(path),
+        cancel=cancel,
     )
     interval = clip.source_samples
     assert interval is not None
@@ -56,6 +62,7 @@ def render_take(
         remaining = _normalized_sample(interval.end_sample, take.sample_rate) - start
         wav.setpos(start)
         while remaining:
+            check_cancelled(cancel)
             count = min(remaining, 65_536)
             reference.writeframesraw(wav.readframes(count))
             remaining -= count

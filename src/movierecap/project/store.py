@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path, PurePath
 from types import TracebackType
-from typing import Self
+from typing import Self, TypeVar
 
 from movierecap.contracts import (
     ExportSnapshot,
@@ -28,6 +28,8 @@ from movierecap.contracts import (
 
 from . import paths
 from .schema import migrate
+
+_SnapshotResult = TypeVar("_SnapshotResult")
 
 
 def _json(value: object) -> str:
@@ -770,7 +772,37 @@ class ProjectStore:
                 self._write_clip(clip)
             return snapshot
 
-    def read_timeline_snapshot(self, build: Callable[[], ExportSnapshot]) -> ExportSnapshot:
+    def exchange_timeline(
+        self, version_id: str, expected: tuple[TimelineClip, ...], revised: tuple[TimelineClip, ...]
+    ) -> None:
+        """Apply explicit edits only if the active timeline still matches the expected clips."""
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self.get_version(version_id)
+            if tuple(self.list_clips(version_id)) != expected:
+                raise ValueError("Монтаж изменился. Обновите черновик и повторите операцию.")
+
+            active = {block.id for block in self.list_blocks(version_id)}
+            if any(
+                clip.version_id != version_id or clip.block_id not in active for clip in revised
+            ):
+                raise ValueError("Изменения содержат клипы другой версии или удалённого абзаца.")
+            revised_by_id = {clip.id: clip for clip in revised}
+            if len(revised_by_id) != len(revised):
+                raise ValueError("В изменениях повторяются идентификаторы клипов.")
+            if any(clip.id in revised_by_id for clip in self.list_clips(version_id, archived=True)):
+                raise ValueError("Изменения не могут заменить архивные клипы.")
+
+            expected_by_id = {clip.id: clip for clip in expected}
+            self._connection.executemany(
+                "DELETE FROM timeline_clips WHERE version_id = ? AND id = ?",
+                ((version_id, clip_id) for clip_id in expected_by_id.keys() - revised_by_id.keys()),
+            )
+            for clip in revised:
+                if expected_by_id.get(clip.id) != clip:
+                    self._write_clip(clip)
+
+    def read_timeline_snapshot(self, build: Callable[[], _SnapshotResult]) -> _SnapshotResult:
         """Read a consistent draft for export without replacing the stored timeline."""
         with self._connection:
             self._connection.execute("BEGIN")

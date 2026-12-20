@@ -21,11 +21,14 @@ def main(argv: list[str] | None = None) -> int:
     demo.add_argument("directory", type=Path, help="Новая папка проекта")
     timeline = commands.add_parser("timeline", help="Собрать и сохранить черновой монтаж")
     resolve = commands.add_parser("export-resolve", help="Собрать пакет FCP 7 XML для Resolve")
-    for command in (timeline, resolve):
+    preview = commands.add_parser("render-preview", help="Вывести проверочный MP4")
+    for command in (timeline, resolve, preview):
         command.add_argument("project", type=Path, help="Папка проекта")
         command.add_argument("--version", help="Название или ID версии")
     resolve.add_argument("destination", type=Path, help="Новая папка пакета")
+    preview.add_argument("destination", type=Path, help="Путь к файлу MP4")
     resolve.add_argument("--portable", action="store_true", help="Включить переносимые клипы")
+    resolve.add_argument("--include-preview", action="store_true", help="Добавить preview.mp4")
     resolve.add_argument(
         "--handle-frames", type=int, default=0, help="Запас кадров с каждой стороны"
     )
@@ -41,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.exit(1, f"Демопроект не создан: {exc}\n")
         print(f"Демопроект создан: {directory}")
         return 0
-    if args.command in {"timeline", "export-resolve"}:
+    if args.command in {"timeline", "export-resolve", "render-preview"}:
         return _run_editing_command(parser, args)
 
     try:
@@ -61,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_editing_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    from .application import build_draft, choose_version, export_resolve
+    from .application import build_draft, choose_version, export_resolve, preview_draft
     from .project import ProjectStore
 
     try:
@@ -69,6 +72,10 @@ def _run_editing_command(parser: argparse.ArgumentParser, args: argparse.Namespa
             version = choose_version(store, args.version)
             if args.command == "timeline":
                 snapshot = build_draft(store, version.id)
+            elif args.command == "render-preview":
+                path = preview_draft(store, version.id, args.destination)
+                print(f"Проверочный MP4: {path}")
+                return 0
             else:
                 snapshot = export_resolve(
                     store,
@@ -76,6 +83,7 @@ def _run_editing_command(parser: argparse.ArgumentParser, args: argparse.Namespa
                     args.destination,
                     portable=args.portable,
                     handle_frames=args.handle_frames,
+                    include_preview=args.include_preview,
                 )
     except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as exc:
         parser.exit(1, f"Операция не выполнена: {exc}\n")

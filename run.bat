@@ -8,17 +8,11 @@ if errorlevel 1 (
     exit /b 1
 )
 if not defined UV_PROJECT_ENVIRONMENT set "UV_PROJECT_ENVIRONMENT=.venv-win"
-if /i "%~1"=="doctor" (
-    uv run --frozen movierecap %*
-) else if /i "%~1"=="demo" (
-    uv run --frozen movierecap %*
-) else if /i "%~1"=="timeline" (
-    uv run --frozen movierecap %*
-) else if /i "%~1"=="export-resolve" (
-    uv run --frozen movierecap %*
-) else (
-    uv run --frozen --extra gui movierecap %*
+set "gui=--extra gui"
+for %%C in (doctor demo timeline export-resolve render-preview -h --help) do (
+    if /i "%~1"=="%%C" set "gui="
 )
+uv run --frozen %gui% movierecap %*
 set "result=%errorlevel%"
 popd
 exit /b %result%

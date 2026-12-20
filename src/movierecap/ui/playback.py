@@ -37,6 +37,7 @@ class MoviePlayer(QWidget):
         self._audio_ordinal = -1
         self._range_end: int | None = None
         self._pending_range: SourceInterval | None = None
+        self._pending_seek: tuple[int, bool] | None = None
 
         self.message = QLabel("Фильм не выбран")
         self.message.setWordWrap(True)
@@ -104,6 +105,10 @@ class MoviePlayer(QWidget):
             if self._pending_range is not None:
                 interval, self._pending_range = self._pending_range, None
                 self.play_interval(interval)
+            elif self._pending_seek is not None:
+                position, play = self._pending_seek
+                self._pending_seek = None
+                self.seek(position, play=play)
 
     def _position_changed(self, position: int) -> None:
         if self._range_end is not None and position >= self._range_end:
@@ -119,12 +124,31 @@ class MoviePlayer(QWidget):
 
     def _error(self, _error: QMediaPlayer.Error, message: str) -> None:
         self._pending_range = None
+        self._pending_seek = None
         self.message.setText(f"Ошибка плеера: {message}")
 
     def _seek(self, position: int) -> None:
         self._range_end = None
         self._pending_range = None
+        self._pending_seek = None
         self.player.setPosition(position)
+
+    def seek(self, position: int, *, play: bool = False) -> None:
+        if self.path is None:
+            return
+        self.clear_interval()
+        if self.player.mediaStatus() in (
+            QMediaPlayer.MediaStatus.NoMedia,
+            QMediaPlayer.MediaStatus.LoadingMedia,
+        ):
+            self._pending_seek = (position, play)
+            return
+        self._seek(position)
+        if play:
+            self.starting.emit()
+            self.player.play()
+        else:
+            self.pause()
 
     def toggle(self) -> None:
         if self.path is None:
@@ -138,6 +162,7 @@ class MoviePlayer(QWidget):
     def play_interval(self, interval: SourceInterval) -> None:
         if self.path is None:
             return
+        self._pending_seek = None
         if self.player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia:
             self._pending_range = interval
             return
@@ -149,6 +174,7 @@ class MoviePlayer(QWidget):
 
     def pause(self) -> None:
         self._pending_range = None
+        self._pending_seek = None
         self.player.pause()
 
     def clear_interval(self) -> None:
@@ -158,5 +184,6 @@ class MoviePlayer(QWidget):
 
     def stop(self) -> None:
         self._pending_range = None
+        self._pending_seek = None
         self._range_end = None
         self.player.stop()
